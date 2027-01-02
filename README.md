@@ -1,43 +1,3 @@
-# N3 — compression sans perte (recherche en cours, 1er janvier 2027)
-
-Prototype de recherche en Python par Eri (elieli1269), publié en open source
-sous licence MIT (voir `LICENSE`).
-
-## État honnête au 1er janvier 2027
-
-- **Comportement livré : v7.1.** Les candidates v7.2 et v7.3 ont été
-  mesurées puis **rejetées en défaut** après critique indépendante
-  (v7.2 : 0 gain, 1 régression construite +152 ; v7.3 : 1 gain ooffice
-  −8 616 mais +12,7 % de temps). Leur code reste présent, désactivé par
-  défaut, pour reproduire les benchmarks.
-- **Nouveauté non démontrée** : N3 assemble des techniques connues
-  (BWT, grammaires/BPE, index de lignes répétées, front-coding,
-  déballage de conteneurs ZIP/PNG/PDF/JPEG, réglages LZMA lc/lp/pb…).
-  Ce n'est pas, à ce stade, une invention démontrée.
-- **Pas meilleur partout** : un compresseur classique mesuré
-  (bz2-9 / lzma-6 / zstd-19 selon le corpus) reste devant sur
-  **au moins 15 des 30 corpus** mesurés. Les gains de N3 sont réels
-  mais ciblés (index de lignes répétées sur dickens/reymont/nci,
-  déballage de conteneurs, held-out stdlib Python −2 068 octets).
-- **Pas plus rapide** : zstd-3 reste beaucoup plus rapide en pur ;
-  les gains récents de taille coûtent du temps.
-- Détail des 5 dernières versions : `resume-n3-5-dernieres.md`.
-  Détail v7.3 : `twosolid73_results.md`.
-
-## Contenu de ce dépôt
-
-- `n3.py` — codec + CLI (`python3 n3.py compress entrée sortie.n3`,
-  puis `python3 n3.py decompress sortie.n3 retour`, vérifié par `cmp`).
-- `resume-n3-5-dernieres.md` — résumé des 5 dernières versions.
-- `twosolid73_results.md` / `twosolid73_table.md` — résultats v7.3.
-- `LICENSE` — MIT.
-
-L'historique détaillé ci-dessous (versions v0.1 à v7.3) mentionne des
-fichiers de benchmark du dépôt de travail local qui ne sont pas tous
-inclus ici.
-
----
-
 # N3 — compression sans perte (v4.4 front-coding de lignes, 26 décembre 2026)
 
 **Ambition** : découvrir une manière plus intelligente de représenter les données
@@ -2090,3 +2050,82 @@ held-out.
   twosolid73_results.md. Aucun deploiement, rien
   publie. Prochaine piste : twosolid max-only avec
   porte plafond, preflate, Canterbury 5 jan 2027.
+- 2027-01-01 v7.4 : porte colonnes sous budget par
+  pente (columns_slope_candidate defaut ; oracle
+  porte UTF-8 negatif sur vrai francais 98,7 %
+  imprimable, piste abandonnee ; pivot defaut test
+  v5.1 rouge : records arithmetiques auto 12111
+  contre 102 mode 11, veto fenetres 4 Kio frais
+  fixes). Raffinement pente fenetres appariees
+  4/16 Kio si meilleur < 2 % taille, ablation False
+  = v7.3 exacte (32 corpus), aucun nouveau tid.
+  1 gain construit records 12111 -> 102, 31
+  egalites, 0 regression, variante records non
+  calibree egalite 1699, classique devant 16/32.
+  Temps 348,4 s contre 309,6 (mode 11 plein records
+  39,9 s, decompression 4,1 s) : plus petit, plus
+  lent sur ce cas, cout nul hors regime. Critique
+  tres dure integree : sortie anticipee < 2 %
+  routee par la porte (records 100k 86 contre 2009),
+  porte memoisee, plancher gain 512, fenetres
+  pleines, estimateur x52 nomme, test v7.4, CLI
+  cmp OK, suite complete non re-verifiee. Aucun
+  gain reel/held-out, nouveaute non demontree.
+  Detail slope74_results.md. Aucun deploiement,
+  rien publie. Prochaine piste : preflate, contexte
+  grammatical, Canterbury 5 jan 2027.
+- 2027-01-01 v7.5 : budget tokens header-only
+  deflate releve 1M -> 4M si payload >= 1 Mio
+  (oracle 26 flux reels : 21 header-only, plafond 1M
+  bloquait mr/ooffice/osdb/reymont et index.html
+  Joyfun 3,13M tokens, ZIP stocke ; preflate retenu
+  famille, neuronal/PAQ ecartes, Canterbury 5 jan
+  2027). Ablation False = v7.4 exacte (36 corpus),
+  aucun nouveau tid/codec, decodeur inchange.
+  3 gains conteneurs reels (calibration oracle, 32
+  corpus bruts inertes) : ZIP Joyfun 3020465 ->
+  2523929 (ablation stockee, classiques ~3,02M),
+  gzip-9 reymont 1820826 -> 1319470, silesia.zip
+  68182744 -> 56256957 (ablation 59193145, -5,0 %,
+  classiques mesures ~68M, zstd-19/lzma-9e non
+  mesures a cette taille), 33 egalites, 0 regression,
+  classique mesure devant 16/36. Temps comp x2-8,
+  decomp 7-54 s sur gros header-only, aucun claim
+  vitesse. Critique tres dure integree : comparaison
+  prediction en flux (abandon 1er ecart, 1 liste
+  tokens), budget global 24M tokens/fichier,
+  negatifs/held-out re-mesures (PNG hero egalite
+  +2,8 s, ZIP Info-ZIP dickens gain, ZIP/PDF reels
+  egalites), tailles identiques apres correctifs,
+  test v7.5, suite complete non re-verifiee.
+  Detail header75_results.md. Aucun deploiement,
+  nouveaute non demontree. Prochaine piste :
+  corrections tokens bornees (samba), parse deflate
+  rapide, contexte grammatical, Canterbury.
+- 2027-01-02 v7.6 : corrections de tokens bornees
+  (codes segment 201+, premier ecart >= 8192 tokens,
+  segments <= 2048, tokens reels <= 16384, blob <=
+  min(256 Kio, payload/4), re-emission exacte verifiee)
+  + parse deflate rapide table 10 bits cachee (critique
+  tres dure integree : premier oracle samba bugue --
+  2,13M tokens divergents annonces, reels 6 segments/
+  6 tokens contre 24 predits, blob 58 o ; cache tables
+  apres regression petits blocs 1,27x ; sao/x-ray
+  exacts niveau 6 ; preflate famille, neuronal ecarte,
+  Canterbury 5 jan 2027). Ablations separees :
+  corr=False = header-only v7.5, double False = v7.5
+  exacte en compression (8/9 corpus octet pour octet,
+  silesia taille v7.5 reproduite), decompression
+  toujours rapide. 9 corpus : 1 gain reel silesia.zip
+  56256957 -> 54726741 (-1530216, -2,72 %, samba
+  deballe ; classiques mesures ~68M, zstd-19/lzma-9e
+  non mesures), 8 egalites dont PNG hero stocke,
+  classique devant sur 3 controles (bz2-9 de 21-22 o).
+  Parse x3,25-4,51 (min de 3), petits blocs x19 ;
+  comp silesia 204,5 s contre 179,7, decomp 35,4
+  contre 27,6 (samba deballe), temps 1 passe bruit
+  nomme, aucun claim vitesse vs zstd. Test v7.6 vert,
+  suite complete non re-verifiee, nouveaute non
+  demontree. Detail corr76_results.md. Aucun
+  deploiement. Prochaine piste : reencode rapide,
+  contexte grammatical, Canterbury.

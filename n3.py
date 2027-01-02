@@ -9052,8 +9052,33 @@ def _budget_relation_allows(data: bytes, best_len: int) -> bool:
                 and 0.5 * est < 0.95 * best_len))
 
 
+_COLUMNS_GATE_CACHE = {}
+
+
 def _budget_columns_allows(data: bytes, best_len: int,
-                           strides) -> bool:
+                           strides,
+                           slope: bool = True) -> bool:
+    # Critique v7.4 : decision memoisee par (contenu,
+    # best, strides, slope) ; la porte etait payee 2-3x
+    # par compress (garde + tournoi + sortie anticipee).
+    import hashlib as _hl
+    key = (_hl.blake2b(data, digest_size=16).digest(),
+           best_len, tuple(strides or ()), slope)
+    hit = _COLUMNS_GATE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = _budget_columns_allows_uncached(
+        data, best_len, strides, slope)
+    if len(_COLUMNS_GATE_CACHE) >= 8:
+        _COLUMNS_GATE_CACHE.clear()
+    _COLUMNS_GATE_CACHE[key] = out
+    return out
+
+
+def _budget_columns_allows_uncached(data: bytes,
+                                    best_len: int,
+                                    strides,
+                                    slope: bool = True) -> bool:
     """v5.1 critique : porte colonnes sous budget.
     L'estimation v4.7 (2 fenetres de 4 Kio aux quarts)
     vetoait un mode 11 gagnant quand des patchs de
@@ -9066,17 +9091,60 @@ def _budget_columns_allows(data: bytes, best_len: int,
     364 395, reel 308 358 ; x-ray/xml/ooffice Silesia
     restent rejetes, medianes 1,3-3,2 x meilleur)."""
     ratios = []
+    sizes4 = []
     for k in range(8):
         seg = data[len(data) * k // 8:len(data) * k // 8 + 4096]
         if seg:
-            ratios.append(
-                len(mode_column_compress(
-                    seg, "full", strides=strides)) / len(seg))
+            sz = len(mode_column_compress(
+                seg, "full", strides=strides))
+            sizes4.append((len(data) * k // 8, sz))
+            ratios.append(sz / len(seg))
     if not ratios:
         return False
     ratios.sort()
     median = ratios[len(ratios) // 2]
-    return median * len(data) < 0.95 * best_len
+    if median * len(data) < 0.95 * best_len:
+        return True
+    # v7.4 : raffinement par pente quand le meilleur
+    # candidat est minuscule (< 2 % de la taille) : les
+    # frais fixes d'une fenetre 4 Kio (plancher ~1,6 %
+    # mesure sur records arithmetiques) dominent alors
+    # l'estimation et vetoaient un mode 11 reel de
+    # 102 octets contre 12 111 (regression d'interaction
+    # delta+lzma, test v5.1 rouge). Pente marginale entre
+    # fenetres appariees 4 Kio et 16 Kio aux memes
+    # departs, mediane des 8 estimations extrapolees.
+    # Oracle74 : records estime 5 332 (passe), x-ray/
+    # xml/ooffice hors regime (< 2 % faux) inchanges.
+    # slope=False = v7.3 exact.
+    # Critique v7.4 : plancher de gain absolu (ne pas
+    # payer un mode 11 plein pour < 512 octets), fenetres
+    # 16 Kio pleines seulement, sz16 <= sz4 non
+    # informatif (pas de pente nulle fabriquee).
+    # L'estimation reste tres conservative (records :
+    # 5 332 estimes, 102 reels, x52) : filtre, pas
+    # predicteur. Seuil 2 % calibre sur ce seul cas,
+    # decision non monotone a la frontiere assumee.
+    if not slope or best_len >= 0.02 * len(data) \
+            or len(data) < 131072 or best_len <= 512:
+        return False
+    ests = []
+    for start, sz4 in sizes4:
+        seg16 = data[start:start + 16384]
+        if len(seg16) < 16384:
+            continue
+        sz16 = len(mode_column_compress(
+            seg16, "full", strides=strides))
+        if sz16 <= sz4:
+            continue
+        marg = (sz16 - sz4) / 12288
+        ests.append(sz4 + marg * (len(data) - 4096))
+    if len(ests) < 4:
+        return False
+    ests.sort()
+    est = ests[len(ests) // 2]
+    return est < 0.95 * best_len \
+        and best_len - est > 512
 
 
 def _lzma6_solid(data: bytes, litctx: bool = False,
@@ -9834,6 +9902,14 @@ _DEFLATE_DEXT = (0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4,
 _DEFLATE_CLORDER = (16, 17, 18, 0, 8, 7, 9, 6, 10, 5,
                     11, 4, 12, 3, 13, 2, 14, 1, 15)
 _DEFLATE_HDR_BASE = 100
+# v7.5 critique : budget global de tokens visites par
+# les parses header-only "big" (>= 1 Mio) pour un
+# fichier, pose par compress() ; None = pas de budget
+# (appels directs). Borne le cout d'un conteneur
+# crafté multi-entrees non concordantes.
+import contextvars as _contextvars
+_BIG_TOKEN_BUDGET = _contextvars.ContextVar(
+    "n3_big_token_budget", default=None)
 
 
 def _deflate_rev(v, n):
@@ -9958,8 +10034,9 @@ def _deflate_huff_decode(br, tab, maxl):
     raise ValueError("code Huffman invalide")
 
 
-def _deflate_parse(payload: bytes, raw_len: int,
-                   max_tokens=None):
+def _deflate_parse_slow(payload: bytes, raw_len: int,
+                   max_tokens=None, expected=None,
+                   counter=None):
     """(tokens, blocs) ou None. Token = (genre, valeur,
     distance, symbole longueur) ; genre 0 litteral,
     1 match. Bloc = dict bfinal/btype/ntok (+ en-tete
@@ -9972,6 +10049,23 @@ def _deflate_parse(payload: bytes, raw_len: int,
     toks = []
     blocks = []
     plain_len = 0
+    # v7.5 critique : expected = comparaison token par
+    # token en flux, abandon au premier ecart, rien
+    # n'est stocke (une seule liste de tokens en
+    # memoire, cas non concordant borne au premier
+    # desaccord). counter[0] compte les tokens visites
+    # (budget global par fichier).
+    def emit(tok):
+        if counter is not None:
+            counter[0] += 1
+        if expected is not None:
+            i = emit.i
+            emit.i = i + 1
+            if i >= len(expected) or expected[i] != tok:
+                raise ValueError("token different")
+        else:
+            toks.append(tok)
+    emit.i = 0
     try:
         while True:
             bfinal = br.get(1)
@@ -9986,7 +10080,7 @@ def _deflate_parse(payload: bytes, raw_len: int,
                     return None
                 blk["len"] = ln
                 for _ in range(ln):
-                    toks.append((0, br.get(8), 0, 0))
+                    emit((0, br.get(8), 0, 0))
                 blk["ntok"] = ln
                 plain_len += ln
             elif btype in (1, 2):
@@ -10050,7 +10144,7 @@ def _deflate_parse(payload: bytes, raw_len: int,
                 while True:
                     s = _deflate_huff_decode(br, lt, lm)
                     if s < 256:
-                        toks.append((0, s, 0, 0))
+                        emit((0, s, 0, 0))
                         blk["ntok"] += 1
                         plain_len += 1
                     elif s == 256:
@@ -10071,13 +10165,14 @@ def _deflate_parse(payload: bytes, raw_len: int,
                         dist = _DEFLATE_DBASE[ds] + dv
                         if dist > plain_len:
                             return None
-                        toks.append((1, length, dist, s))
+                        emit((1, length, dist, s))
                         blk["ntok"] += 1
                         plain_len += length
                     if plain_len > raw_len:
                         return None
-                    if max_tokens is not None \
-                            and len(toks) > max_tokens:
+                    if max_tokens is not None and \
+                            (len(toks) if expected is None
+                             else emit.i) > max_tokens:
                         return None
             else:
                 return None  # btype 3 reserve
@@ -10093,7 +10188,417 @@ def _deflate_parse(payload: bytes, raw_len: int,
     if plain_len != raw_len or br.acc != 0 \
             or br.pos != len(payload):
         return None
+    if expected is not None and emit.i != len(expected):
+        return None
     return toks, blocks
+
+
+
+# --- v7.6 : parse deflate rapide (table de consultation
+# 10 bits + remplissage bulk du registre de bits).
+# Oracle 2027-01-02, corrige apres critique (premier
+# oracle bugue, hash de segment a poids absolu) : samba
+# ne diverge de la prediction zlib-6 que de 6 segments /
+# 6 tokens reels contre 24 predits (premier ecart token
+# 1 574 993) ; sao/x-ray sont exacts niveau 6. D'ou
+# v7.6 en deux switches separes : corrections bornees
+# ci-dessous et parse rapide ici (le parse bit a bit
+# v6.0 coutait l'essentiel des 7-54 s de decompression
+# header-only v7.5 ; mesure bout-en-bout dans
+# corr76_results.md). Meme contrat que
+# _deflate_parse_slow (tokens, blocs, bornes, rejets),
+# tailles identiques par construction ; ablation
+# fast_parse_candidate=False = parse v7.5 exact.
+# Famille connue (tables Huffman), nouveaute non
+# demontree.
+_FAST_PARSE = _contextvars.ContextVar(
+    "n3_fast_parse", default=True)
+
+
+# Critique v7.6 : cache borne des tables (les tables
+# statiques etaient reconstruites a chaque bloc ; un
+# flux a nombreux petits blocs rendait le parse rapide
+# plus lent que le lent, mesure 1,27x). Cle = longueurs
+# exactes + peek ; purge complete a 128 entrees.
+_FAST_TABLE_CACHE = {}
+
+
+def _deflate_fast_table(lengths, peek):
+    """(table peek bits [sym<<4|longueur ou -1], codes
+    longs {(longueur, code renverse): sym}, longueur
+    max) ou None si arbre invalide (meme validation
+    que _deflate_codes)."""
+    key = (bytes(lengths), peek)
+    got = _FAST_TABLE_CACHE.get(key, False)
+    if got is not False:
+        return got
+    codes = _deflate_codes(lengths)
+    if codes is None:
+        result = None
+    else:
+        tab = [-1] * (1 << peek)
+        slow = {}
+        for sym, cl in enumerate(codes):
+            if not cl:
+                continue
+            rev = _deflate_rev(cl[0], cl[1])
+            if cl[1] <= peek:
+                packed = (sym << 4) | cl[1]
+                for v in range(rev, 1 << peek,
+                               1 << cl[1]):
+                    tab[v] = packed
+            else:
+                slow[(cl[1], rev)] = sym
+        result = (tab, slow,
+                  max(lengths) if lengths else 0)
+    if len(_FAST_TABLE_CACHE) >= 128:
+        _FAST_TABLE_CACHE.clear()
+    _FAST_TABLE_CACHE[key] = result
+    return result
+
+
+def _deflate_parse_fast(payload: bytes, raw_len: int,
+                        max_tokens=None, expected=None,
+                        counter=None):
+    """Meme contrat que _deflate_parse_slow."""
+    d = payload
+    n = len(d)
+    pos = 0
+    acc = 0
+    nbits = 0
+    toks = []
+    blocks = []
+    plain_len = 0
+    emit_i = 0
+    exp = expected
+    cnt = counter
+    try:
+        while True:
+            while nbits < 3 and pos < n:
+                acc |= d[pos] << nbits
+                pos += 1
+                nbits += 8
+            if nbits < 3:
+                return None
+            bfinal = acc & 1
+            btype = (acc >> 1) & 3
+            acc >>= 3
+            nbits -= 3
+            blk = {"bfinal": bfinal, "btype": btype,
+                   "ntok": 0}
+            if btype == 0:
+                drop = nbits % 8
+                if acc & ((1 << drop) - 1):
+                    return None
+                acc >>= drop
+                nbits -= drop
+                while nbits < 32 and pos < n:
+                    acc |= d[pos] << nbits
+                    pos += 1
+                    nbits += 8
+                if nbits < 32:
+                    return None
+                v = acc & 0xFFFFFFFF
+                acc >>= 32
+                nbits -= 32
+                ln = v & 0xFFFF
+                if (v >> 16) != (ln ^ 0xFFFF):
+                    return None
+                blk["len"] = ln
+                for _ in range(ln):
+                    while nbits < 8 and pos < n:
+                        acc |= d[pos] << nbits
+                        pos += 1
+                        nbits += 8
+                    if nbits < 8:
+                        return None
+                    tok = (0, acc & 255, 0, 0)
+                    acc >>= 8
+                    nbits -= 8
+                    if cnt is not None:
+                        cnt[0] += 1
+                    if exp is not None:
+                        if emit_i >= len(exp) \
+                                or exp[emit_i] != tok:
+                            raise ValueError(
+                                "token different")
+                        emit_i += 1
+                    else:
+                        toks.append(tok)
+                blk["ntok"] = ln
+                plain_len += ln
+            elif btype in (1, 2):
+                if btype == 1:
+                    litlen = [8] * 144 + [9] * 112 \
+                        + [7] * 24 + [8] * 8
+                    distlen = [5] * 30
+                else:
+                    def get(n_):
+                        nonlocal acc, nbits, pos
+                        while nbits < n_ and pos < n:
+                            acc |= d[pos] << nbits
+                            pos += 1
+                            nbits += 8
+                        if nbits < n_:
+                            raise ValueError(
+                                "deflate tronque")
+                        v_ = acc & ((1 << n_) - 1) \
+                            if n_ else 0
+                        acc >>= n_
+                        nbits -= n_
+                        return v_
+
+                    hlit = get(5) + 257
+                    hdist = get(5) + 1
+                    hclen = get(4) + 4
+                    cl = [0] * 19
+                    clraw = []
+                    for i in range(hclen):
+                        v = get(3)
+                        cl[_DEFLATE_CLORDER[i]] = v
+                        clraw.append(v)
+                    ct = _deflate_fast_table(cl, 7)
+                    if ct is None or not ct[2]:
+                        return None
+                    ctab, cslow, cmax = ct
+                    lengths = []
+                    ops = []
+                    while len(lengths) < hlit + hdist:
+                        while nbits < 7 and pos < n:
+                            acc |= d[pos] << nbits
+                            pos += 1
+                            nbits += 8
+                        e = ctab[acc & 127]
+                        if e >= 0:
+                            l_ = e & 15
+                            if l_ > nbits:
+                                return None
+                            acc >>= l_
+                            nbits -= l_
+                            s = e >> 4
+                        else:
+                            code = 0
+                            s = None
+                            for l_ in range(1, cmax + 1):
+                                code |= get(1) << (l_ - 1)
+                                s = cslow.get((l_, code))
+                                if s is not None:
+                                    break
+                            if s is None:
+                                return None
+                        if s < 16:
+                            lengths.append(s)
+                            ops.append((s, 0))
+                        elif s == 16:
+                            if not lengths:
+                                return None
+                            r = get(2) + 3
+                            lengths += [lengths[-1]] * r
+                            ops.append((16, r))
+                        elif s == 17:
+                            r = get(3) + 3
+                            lengths += [0] * r
+                            ops.append((17, r))
+                        else:
+                            r = get(7) + 11
+                            lengths += [0] * r
+                            ops.append((18, r))
+                    if len(lengths) != hlit + hdist:
+                        return None
+                    litlen = lengths[:hlit]
+                    distlen = lengths[hlit:]
+                    blk.update(hlit=hlit, hdist=hdist,
+                               hclen=hclen, cl=cl,
+                               clraw=clraw, ops=ops)
+                blk["litlen"] = litlen
+                blk["distlen"] = distlen
+                lt = _deflate_fast_table(litlen, 10)
+                if lt is None or not lt[2]:
+                    return None
+                ltab, lslow, lmax = lt
+                if any(distlen):
+                    # Validation immediate (contrat du
+                    # parse lent), table construite au
+                    # premier match seulement (critique
+                    # v7.6 : blocs sans match).
+                    if _deflate_codes(distlen) is None:
+                        return None
+                    dtab = False
+                else:
+                    dtab = None
+                ntok_blk = 0
+                while True:
+                    if nbits < 10:
+                        while nbits < 32 and pos < n:
+                            acc |= d[pos] << nbits
+                            pos += 1
+                            nbits += 8
+                    e = ltab[acc & 1023]
+                    if e >= 0:
+                        l_ = e & 15
+                        if l_ > nbits:
+                            return None
+                        acc >>= l_
+                        nbits -= l_
+                        s = e >> 4
+                    else:
+                        code = 0
+                        s = None
+                        for l_ in range(1, lmax + 1):
+                            if nbits < 1:
+                                while nbits < 32 \
+                                        and pos < n:
+                                    acc |= d[pos] << nbits
+                                    pos += 1
+                                    nbits += 8
+                                if nbits < 1:
+                                    return None
+                            code |= (acc & 1) << (l_ - 1)
+                            acc >>= 1
+                            nbits -= 1
+                            s = lslow.get((l_, code))
+                            if s is not None:
+                                break
+                        if s is None:
+                            return None
+                    if s < 256:
+                        tok = (0, s, 0, 0)
+                        plain_len += 1
+                    elif s == 256:
+                        break
+                    else:
+                        ex = _DEFLATE_LEXT[s - 257]
+                        if ex:
+                            if nbits < ex:
+                                while nbits < 32 \
+                                        and pos < n:
+                                    acc |= d[pos] << nbits
+                                    pos += 1
+                                    nbits += 8
+                                if nbits < ex:
+                                    return None
+                            ev = acc & ((1 << ex) - 1)
+                            acc >>= ex
+                            nbits -= ex
+                        else:
+                            ev = 0
+                        length = _DEFLATE_LBASE[s - 257] \
+                            + ev
+                        if dtab is None:
+                            return None
+                        if dtab is False:
+                            dt = _deflate_fast_table(
+                                distlen, 10)
+                            if dt is None:
+                                return None
+                            dtab, dslow, dmax = dt
+                        if nbits < 10:
+                            while nbits < 32 and pos < n:
+                                acc |= d[pos] << nbits
+                                pos += 1
+                                nbits += 8
+                        e = dtab[acc & 1023]
+                        if e >= 0:
+                            l_ = e & 15
+                            if l_ > nbits:
+                                return None
+                            acc >>= l_
+                            nbits -= l_
+                            ds = e >> 4
+                        else:
+                            code = 0
+                            ds = None
+                            for l_ in range(1, dmax + 1):
+                                if nbits < 1:
+                                    while nbits < 32 \
+                                            and pos < n:
+                                        acc |= d[pos] \
+                                            << nbits
+                                        pos += 1
+                                        nbits += 8
+                                    if nbits < 1:
+                                        return None
+                                code |= (acc & 1) \
+                                    << (l_ - 1)
+                                acc >>= 1
+                                nbits -= 1
+                                ds = dslow.get((l_, code))
+                                if ds is not None:
+                                    break
+                            if ds is None:
+                                return None
+                        if ds >= 30:
+                            return None
+                        de = _DEFLATE_DEXT[ds]
+                        if de:
+                            if nbits < de:
+                                while nbits < 32 \
+                                        and pos < n:
+                                    acc |= d[pos] << nbits
+                                    pos += 1
+                                    nbits += 8
+                                if nbits < de:
+                                    return None
+                            dv = acc & ((1 << de) - 1)
+                            acc >>= de
+                            nbits -= de
+                        else:
+                            dv = 0
+                        dist = _DEFLATE_DBASE[ds] + dv
+                        if dist > plain_len:
+                            return None
+                        tok = (1, length, dist, s)
+                        plain_len += length
+                    if cnt is not None:
+                        cnt[0] += 1
+                    if exp is not None:
+                        if emit_i >= len(exp) \
+                                or exp[emit_i] != tok:
+                            raise ValueError(
+                                "token different")
+                        emit_i += 1
+                    else:
+                        toks.append(tok)
+                    ntok_blk += 1
+                    if plain_len > raw_len:
+                        return None
+                    if max_tokens is not None and \
+                            (emit_i if exp is not None
+                             else len(toks)) > max_tokens:
+                        return None
+                blk["ntok"] = ntok_blk
+            else:
+                return None
+            if plain_len > raw_len:
+                return None
+            blocks.append(blk)
+            if len(blocks) > 100000:
+                return None
+            if bfinal:
+                break
+    except (ValueError, IndexError):
+        return None
+    # Bits restants : padding final < 8 bits, tous nuls,
+    # aucun octet trainant (equivalent du controle
+    # acc == 0 et pos == len du parse lent, qui lisait
+    # octet par octet sans avance).
+    if plain_len != raw_len or acc != 0 \
+            or nbits + 8 * (n - pos) >= 8:
+        return None
+    if exp is not None and emit_i != len(exp):
+        return None
+    return toks, blocks
+
+
+def _deflate_parse(payload: bytes, raw_len: int,
+                   max_tokens=None, expected=None,
+                   counter=None):
+    if _FAST_PARSE.get():
+        return _deflate_parse_fast(
+            payload, raw_len, max_tokens, expected,
+            counter)
+    return _deflate_parse_slow(
+        payload, raw_len, max_tokens, expected, counter)
 
 
 def _deflate_reencode(toks, blocks) -> bytes:
@@ -10339,8 +10844,233 @@ def _deflate_header_parse(blob: bytes):
     return blocks
 
 
+# --- v7.6 : corrections de tokens bornees (codes
+# segment 201+parametre). Oracle corrige 2027-01-02 :
+# samba (silesia.zip, encodeur inconnu) ne diverge de
+# la prediction zlib-6 que de 6 segments / 6 tokens
+# reels contre 24 predits, premier ecart au token
+# 1 574 993 ; le header-only v6.0 le laissait litteral
+# (5 446 199 o) alors que son brut se compresse a
+# ~3,79 Mo. Schema statique borne : segments divergents
+# entre points de synchro d'offset brut, tokens reels
+# du segment stockes tels quels, le decodeur recolle
+# sur la prediction. Pas un predicteur preflate (pas de
+# re-jeu du chercheur de matches) : accepte seulement
+# si divergence petite (bornes ci-dessous) et
+# re-emission exacte verifiee a la compression.
+# Famille preflate/precomp connue, nouveaute non
+# demontree.
+_DEFLATE_CORR_BASE = 200
+_TOKEN_CORR = _contextvars.ContextVar(
+    "n3_token_corr", default=True)
+
+
+def _deflate_corr_segments(toks, ptoks):
+    """[(a0, a1, b0, b1)] segments divergents entre
+    synchros d'offset (a = reel, b = predit), fusion
+    des ecarts <= 2 tokens egaux. Termine toujours :
+    a offset egal et tokens differents, les deux cotes
+    avancent (critique v7.6 : la version oracle
+    bouclait sur match contre match de meme longueur).
+    """
+    segs = []
+    i = j = oi = oj = 0
+    na, nb = len(toks), len(ptoks)
+    while i < na and j < nb:
+        if oi == oj and toks[i] == ptoks[j]:
+            s = 1 if toks[i][0] == 0 else toks[i][1]
+            oi += s
+            oj += s
+            i += 1
+            j += 1
+            continue
+        a0, b0 = i, j
+        while True:
+            if oi < oj and i < na:
+                oi += 1 if toks[i][0] == 0 else toks[i][1]
+                i += 1
+            elif oj < oi and j < nb:
+                oj += 1 if ptoks[j][0] == 0 \
+                    else ptoks[j][1]
+                j += 1
+            elif oi == oj and (i >= na or j >= nb
+                               or toks[i] == ptoks[j]):
+                break
+            elif i < na and j < nb:
+                oi += 1 if toks[i][0] == 0 else toks[i][1]
+                oj += 1 if ptoks[j][0] == 0 \
+                    else ptoks[j][1]
+                i += 1
+                j += 1
+            else:
+                break
+        segs.append((a0, i, b0, j))
+    if i < na or j < nb:
+        segs.append((i, na, j, nb))
+    merged = []
+    for a0, a1, b0, b1 in segs:
+        if merged and a0 - merged[-1][1] <= 2:
+            merged[-1] = (merged[-1][0], a1,
+                          merged[-1][2], b1)
+        else:
+            merged.append((a0, a1, b0, b1))
+    return merged
+
+
+def _deflate_corr_blob(toks, segs) -> bytes:
+    body = bytearray()
+    put_varint(body, len(segs))
+    prev = 0
+    for a0, a1, b0, b1 in segs:
+        put_varint(body, b0 - prev)
+        put_varint(body, b1 - b0)
+        put_varint(body, a1 - a0)
+        prev = b1
+        for kind, val, dist, lsym in toks[a0:a1]:
+            if kind == 0:
+                body.append(0)
+                body.append(val)
+            else:
+                body.append(1)
+                put_varint(body, val)
+                put_varint(body, dist)
+                body.append(lsym - 257)
+    return bytes(body)
+
+
+def _deflate_corr_parse(blob: bytes):
+    """[(delta, pred_count, [tokens reels])] valide,
+    ou ValueError. Bornes anti-bombe sur tout."""
+    try:
+        nseg, pos = get_varint(blob, 0)
+    except IndexError:
+        raise ValueError("corrections tronquees")
+    if nseg > 65536:
+        raise ValueError("corrections : trop de segments")
+    out = []
+    total_act = 0
+    for _ in range(nseg):
+        try:
+            delta, pos = get_varint(blob, pos)
+            pcount, pos = get_varint(blob, pos)
+            acount, pos = get_varint(blob, pos)
+        except IndexError:
+            raise ValueError("corrections tronquees")
+        if pcount > (1 << 26) or acount > 65536:
+            raise ValueError("corrections : comptes")
+        total_act += acount
+        if total_act > 262144:
+            raise ValueError("corrections : trop de tokens")
+        act = []
+        for _ in range(acount):
+            if pos >= len(blob):
+                raise ValueError("corrections tronquees")
+            tag = blob[pos]
+            pos += 1
+            if tag == 0:
+                if pos >= len(blob):
+                    raise ValueError(
+                        "corrections tronquees")
+                act.append((0, blob[pos], 0, 0))
+                pos += 1
+            elif tag == 1:
+                try:
+                    length, pos = get_varint(blob, pos)
+                    dist, pos = get_varint(blob, pos)
+                except IndexError:
+                    raise ValueError(
+                        "corrections tronquees")
+                if pos >= len(blob):
+                    raise ValueError(
+                        "corrections tronquees")
+                lsym = blob[pos] + 257
+                pos += 1
+                if not 3 <= length <= 258 \
+                        or not 1 <= dist <= 32768 \
+                        or lsym > 285 \
+                        or not (_DEFLATE_LBASE[lsym - 257]
+                                <= length
+                                <= _DEFLATE_LBASE[lsym - 257]
+                                + (1 << _DEFLATE_LEXT[
+                                    lsym - 257]) - 1):
+                    raise ValueError(
+                        "corrections : match invalide")
+                act.append((1, length, dist, lsym))
+            else:
+                raise ValueError("corrections : tag")
+        out.append((delta, pcount, act))
+    if pos != len(blob):
+        raise ValueError("corrections : octets trainants")
+    return out
+
+
+def _deflate_corr_decode(code: int, stored: bytes) \
+        -> bytes:
+    """Flux deflate exact depuis en-tetes + corrections
+    + brut. Leve ValueError si incoherent."""
+    param = code - _DEFLATE_CORR_BASE
+    if not 1 <= param <= len(_DEFLATE_PARAMS):
+        raise ValueError("corrections : code inconnu")
+    try:
+        blen, pos = get_varint(stored, 0)
+    except IndexError:
+        raise ValueError("corrections tronquees")
+    if blen > len(stored) - pos:
+        raise ValueError("corrections tronquees")
+    blocks = _deflate_header_parse(stored[pos:pos + blen])
+    pos += blen
+    try:
+        clen, pos = get_varint(stored, pos)
+    except IndexError:
+        raise ValueError("corrections tronquees")
+    if clen > len(stored) - pos:
+        raise ValueError("corrections tronquees")
+    segs = _deflate_corr_parse(stored[pos:pos + clen])
+    raw = stored[pos + clen:]
+    if sum(b["ntok"] for b in blocks) \
+            > len(raw) + len(blocks) and raw:
+        raise ValueError("corrections : ntok > brut")
+    level, mem, strat = _DEFLATE_PARAMS[param - 1]
+    co = zlib.compressobj(level, zlib.DEFLATED, -15,
+                          mem, strat)
+    pred = b"".join(
+        co.compress(raw[off:off + 262144])
+        for off in range(0, len(raw), 262144)) \
+        + co.flush()
+    got = _deflate_parse(pred, len(raw))
+    if got is None:
+        raise ValueError(
+            "corrections : prediction illisible")
+    ptoks = got[0]
+    toks = []
+    cursor = 0
+    for delta, pcount, act in segs:
+        start = cursor + delta
+        if start > len(ptoks) \
+                or start + pcount > len(ptoks):
+            raise ValueError(
+                "corrections : segment hors prediction")
+        # Meme couverture brute des deux cotes.
+        span_pred = sum(1 if t[0] == 0 else t[1]
+                        for t in ptoks[start:
+                                       start + pcount])
+        span_act = sum(1 if t[0] == 0 else t[1]
+                       for t in act)
+        if span_pred != span_act:
+            raise ValueError(
+                "corrections : couverture differente")
+        toks += ptoks[cursor:start]
+        toks += act
+        cursor = start + pcount
+    toks += ptoks[cursor:]
+    if sum(b["ntok"] for b in blocks) != len(toks):
+        raise ValueError("corrections : ntok != tokens")
+    return _deflate_reencode(toks, blocks)
+
+
 def _deflate_header_try(raw: bytes, payload: bytes,
-                        hint=None, filtered=False):
+                        hint=None, filtered=False,
+                        big=False):
     """(code 101+, prefixe varint+blob) si les tokens
     de payload sont exactement ceux d'une recompression
     zlib aux parametres usuels (6/9/1, + Z_FILTERED
@@ -10348,7 +11078,9 @@ def _deflate_header_try(raw: bytes, payload: bytes,
     originaux reproduit payload a l'octet pres.
     Portes (critique v6.0) : payload >= 2 Kio, brut
     <= 32 Mio, budget tokens min(1M, max(128K,
-    payload)) applique pendant les parses (un flux
+    payload)) applique pendant les parses, releve a
+    4M si big et payload >= 1 Mio (v7.5, sous budget
+    global par fichier) (un flux
     RLE/Huffman-only a ~2 tokens/octet compresse et
     ne peut pas etre a tokens identiques d'une
     prediction LZ usuelle : abandon tot plutot que
@@ -10362,8 +11094,35 @@ def _deflate_header_try(raw: bytes, payload: bytes,
     differents de 6/9/1)."""
     if len(payload) < 2048 or len(raw) > 33554432:
         return None
-    max_tokens = min(1000000, max(131072, len(payload)))
-    got = _deflate_parse(payload, len(raw), max_tokens)
+    # v7.5 : plafond tokens releve pour les gros flux
+    # (payload >= 1 Mio) : le plafond 1M bloquait le
+    # header-only sur des flux reels a tokens
+    # identiques (mr/ooffice/osdb/reymont de
+    # silesia.zip, index.html Joyfun 3,13M tokens : le
+    # ZIP entier ressortait stocke). Plafond franc 4M
+    # (tokens/payload peut depasser 1 : Joyfun 3,13M
+    # tokens / 3,02M o), calibre sur ces cas, pas
+    # derive. Critique v7.5 : comparaison prediction
+    # en flux (abandon au premier ecart, une seule
+    # liste de tokens) et budget global par fichier
+    # (_BIG_TOKEN_BUDGET, tokens visites debites) :
+    # budget epuise = retour au plafond v7.4 pour les
+    # flux suivants. big=False ou payload < 1 Mio =
+    # v7.4 exact.
+    budget = _BIG_TOKEN_BUDGET.get()
+    big = big and len(payload) >= 1048576 and \
+        (budget is None or budget > 0)
+    if big:
+        max_tokens = 4000000
+    else:
+        max_tokens = min(1000000,
+                         max(131072, len(payload)))
+    counter = [0] if big and budget is not None else None
+    got = _deflate_parse(payload, len(raw), max_tokens,
+                         counter=counter)
+    if counter is not None:
+        budget -= counter[0]
+        _BIG_TOKEN_BUDGET.set(budget)
     if got is None:
         return None
     toks, blocks = got
@@ -10387,6 +11146,9 @@ def _deflate_header_try(raw: bytes, payload: bytes,
         # voisins visent gzip/ZIP/PDF).
         params += [(lvl, 8, 0)
                    for lvl in (2, 3, 4, 5, 7, 8)]
+    corr_on = _TOKEN_CORR.get() \
+        and len(payload) >= 8192
+    best_corr = None  # (premier_ecart, parametre)
     for level, mem, strat in params:
         co = zlib.compressobj(level, zlib.DEFLATED, -15,
                               mem, strat)
@@ -10394,9 +11156,27 @@ def _deflate_header_try(raw: bytes, payload: bytes,
             co.compress(raw[off:off + 262144])
             for off in range(0, len(raw), 262144)) \
             + co.flush()
+        counter = [0] if (big and budget is not None) \
+            or corr_on else None
         got_pred = _deflate_parse(pred, len(raw),
-                                  max_tokens)
-        if got_pred is None or got_pred[0] != toks:
+                                  max_tokens,
+                                  expected=toks,
+                                  counter=counter)
+        if counter is not None and big \
+                and budget is not None:
+            budget -= counter[0]
+            _BIG_TOKEN_BUDGET.set(budget)
+        if got_pred is None:
+            # v7.6 : premier ecart tardif = candidat
+            # corrections bornees (un seul essai, le
+            # parametre au premier ecart le plus tardif).
+            if corr_on and counter is not None \
+                    and counter[0] >= 8193:
+                first = counter[0] - 1
+                if best_corr is None \
+                        or first > best_corr[0]:
+                    best_corr = (first,
+                                 (level, mem, strat))
             continue
         try:
             if _deflate_reencode(toks, blocks) != payload:
@@ -10409,6 +11189,51 @@ def _deflate_header_try(raw: bytes, payload: bytes,
         put_varint(prefix, len(blob))
         prefix += blob
         return code, bytes(prefix)
+    if best_corr is not None:
+        # Bornes : segments <= 2048, tokens reels
+        # <= 16384, blob <= min(256 Kio, payload/4).
+        # Verification exacte par re-emission avant
+        # acceptation, comme le header-only.
+        level, mem, strat = best_corr[1]
+        co = zlib.compressobj(level, zlib.DEFLATED, -15,
+                              mem, strat)
+        pred = b"".join(
+            co.compress(raw[off:off + 262144])
+            for off in range(0, len(raw), 262144)) \
+            + co.flush()
+        counter = [0] if big and budget is not None \
+            else None
+        got_pred = _deflate_parse(pred, len(raw),
+                                  max_tokens,
+                                  counter=counter)
+        if counter is not None:
+            budget -= counter[0]
+            _BIG_TOKEN_BUDGET.set(budget)
+        if got_pred is not None:
+            ptoks = got_pred[0]
+            segs = _deflate_corr_segments(toks, ptoks)
+            act_toks = sum(a1 - a0
+                           for a0, a1, b0, b1 in segs)
+            if segs and len(segs) <= 2048 \
+                    and act_toks <= 16384:
+                cblob = _deflate_corr_blob(toks, segs)
+                if len(cblob) <= min(262144,
+                                     len(payload) // 4):
+                    try:
+                        ok = _deflate_reencode(
+                            toks, blocks) == payload
+                    except ValueError:
+                        ok = False
+                    if ok:
+                        code = _DEFLATE_PARAMS.index(
+                            (level, mem, strat)) + 1 \
+                            + _DEFLATE_CORR_BASE
+                        prefix = bytearray()
+                        put_varint(prefix, len(blob))
+                        prefix += blob
+                        put_varint(prefix, len(cblob))
+                        prefix += cblob
+                        return code, bytes(prefix)
     return None
 
 
@@ -10456,7 +11281,8 @@ def _container_cap(data: bytes) -> int:
     return min(536870912, 32 * len(data) + 16777216)
 
 
-def _container_segments_zip(data: bytes, header=True):
+def _container_segments_zip(data: bytes, header=True,
+                            header_big=False):
     """Segments [(debut, fin, code, stocke)] ou None.
     Parse par le repertoire central (descripteurs de
     donnees et en-tetes locaux incoherents toleres : tout
@@ -10537,10 +11363,12 @@ def _container_segments_zip(data: bytes, header=True):
     # usize declares avant toute decompression.
     if sum(r[3] for r in ranges) > _container_cap(data):
         return None
-    return _container_build(data, ranges, header=header)
+    return _container_build(data, ranges, header=header,
+                            header_big=header_big)
 
 
-def _container_segments_gzip(data: bytes, header=True):
+def _container_segments_gzip(data: bytes, header=True,
+                             header_big=False):
     """Membres gzip consecutifs ; en-tete (FEXTRA/FNAME/
     FCOMMENT/FHCRC) et queue CRC/ISIZE litteraux, flux
     deflate reproductible deballe. Octets apres le
@@ -10607,11 +11435,12 @@ def _container_segments_gzip(data: bytes, header=True):
     if not ranges:
         return None
     return _container_build(data, ranges, gzip=True,
-                            header=header)
+                            header=header,
+                            header_big=header_big)
 
 
 def _container_build(data: bytes, ranges, gzip=False,
-                     header=True):
+                     header=True, header_big=False):
     """ranges triees sans chevauchement -> segments
     litteraux/deflate. Un flux non reproductible ou au
     CRC faux reste litteral (pas de rejet global)."""
@@ -10648,7 +11477,7 @@ def _container_build(data: bytes, ranges, gzip=False,
             if not code and header:
                 # v6.0 : tokens identiques, en-tetes seuls.
                 got_hdr = _deflate_header_try(
-                    raw, payload, hint)
+                    raw, payload, hint, big=header_big)
                 if got_hdr is not None:
                     code, prefix = got_hdr
                     stored = prefix + raw
@@ -10667,7 +11496,8 @@ def _container_build(data: bytes, ranges, gzip=False,
 
 
 def _container_candidate_payload(data: bytes,
-                                 header=True):
+                                 header=True,
+                                 header_big=False):
     """Payload mode 12 tid 23 codec 9 (lzma-6, bz2-9
     sans lzma) ou None. Porte : flux reproductibles
     >= 40 % du fichier (sinon le plein lzma-6 du corps
@@ -10676,9 +11506,11 @@ def _container_candidate_payload(data: bytes,
     <= 32x fichier + 16 Mio, <= 512 Mio). Rendu
     seulement si < 99 % du fichier."""
     if data[:4] == b"PK\x03\x04":
-        got = _container_segments_zip(data, header)
+        got = _container_segments_zip(data, header,
+                                      header_big)
     elif data[:3] == b"\x1f\x8b\x08":
-        got = _container_segments_gzip(data, header)
+        got = _container_segments_gzip(data, header,
+                                       header_big)
     else:
         return None
     if got is None:
@@ -10731,11 +11563,15 @@ def _container_decode(body: bytes, body_len: int) -> bytes:
     for _ in range(nseg):
         code, pos = get_varint(body, pos)
         size, pos = get_varint(body, pos)
-        if code in (14, 15, 16, 114, 115, 116) or (
+        if code in (14, 15, 16, 114, 115, 116,
+                    214, 215, 216) or (
                 code > len(_DEFLATE_PARAMS) and not (
                     _DEFLATE_HDR_BASE + 1 <= code
                     <= _DEFLATE_HDR_BASE
-                    + len(_DEFLATE_PARAMS))):
+                    + len(_DEFLATE_PARAMS))
+                and not (_DEFLATE_CORR_BASE + 1 <= code
+                         <= _DEFLATE_CORR_BASE
+                         + len(_DEFLATE_PARAMS))):
             # Codes 14-16/114-116 (Z_FILTERED) jamais
             # emis par l'encodeur conteneur (critique
             # v6.0, harmonise avec PDF).
@@ -10749,6 +11585,8 @@ def _container_decode(body: bytes, body_len: int) -> bytes:
         pos += size
         if code == 0:
             out += stored
+        elif code > _DEFLATE_CORR_BASE:
+            out += _deflate_corr_decode(code, stored)
         elif code > _DEFLATE_HDR_BASE:
             out += _deflate_header_decode(code, stored)
         else:
@@ -10769,7 +11607,8 @@ def _container_decode(body: bytes, body_len: int) -> bytes:
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
-def _png_segments(data: bytes, header=True):
+def _png_segments(data: bytes, header=True,
+                  header_big=False):
     """Segments PNG v5.8 ou None. Le flux zlib IDAT est
     decoupe en morceaux par les chunks (frontieres
     arbitraires) : chaque morceau devient un segment
@@ -10836,7 +11675,8 @@ def _png_segments(data: bytes, header=True):
         prefix = b""
         if not code and header:
             got_hdr = _deflate_header_try(
-                raw, payload[2:-4], filtered=True)
+                raw, payload[2:-4], filtered=True,
+                big=header_big)
             if got_hdr is not None:
                 code, prefix = got_hdr
         if not code:
@@ -10866,13 +11706,14 @@ def _png_segments(data: bytes, header=True):
     return segs, repro, raw_total, n - repro
 
 
-def _png_candidate_payload(data: bytes, header=True):
+def _png_candidate_payload(data: bytes, header=True,
+                           header_big=False):
     """Payload mode 12 tid 24 ou None. Memes portes que
     le conteneur v5.7 (reproductible >= 40 %, expansion
     bornee, rendu si < 99 %). Corps solide : lzma-6 et
     bz2-9 essayes, plus petit garde (mesure oracle :
     bz2 bat souvent lzma-6 sur scanlines filtrees)."""
-    got = _png_segments(data, header)
+    got = _png_segments(data, header, header_big)
     if got is None:
         return None
     segs, repro, raw_total, literal = got
@@ -10932,6 +11773,10 @@ def _png_decode(body: bytes, body_len: int) -> bytes:
                         and not (_DEFLATE_HDR_BASE + 1
                                  <= code
                                  <= _DEFLATE_HDR_BASE
+                                 + len(_DEFLATE_PARAMS))
+                        and not (_DEFLATE_CORR_BASE + 1
+                                 <= code
+                                 <= _DEFLATE_CORR_BASE
                                  + len(_DEFLATE_PARAMS))):
                 raise ValueError("PNG : descripteur inconnu")
             descs.append((kind, size, slot_len, code))
@@ -10954,7 +11799,12 @@ def _png_decode(body: bytes, body_len: int) -> bytes:
             if stream is not None or not code \
                     or len(stored) < 6:
                 raise ValueError("PNG : flux incoherent")
-            if code > _DEFLATE_HDR_BASE:
+            if code > _DEFLATE_CORR_BASE:
+                stream = stored[:2] \
+                    + _deflate_corr_decode(
+                        code, stored[6:]) \
+                    + stored[2:6]
+            elif code > _DEFLATE_HDR_BASE:
                 stream = stored[:2] \
                     + _deflate_header_decode(
                         code, stored[6:]) \
@@ -11016,7 +11866,7 @@ _PDF_LENGTH_RE = re.compile(
 
 
 def _pdf_flate_stored(pay: bytes, room: int,
-                      header=True):
+                      header=True, header_big=False):
     """(code, hdr+adler+raw) si pay est un flux zlib
     reproductible par _deflate_reproduce, sinon None."""
     if len(pay) < 7:
@@ -11038,7 +11888,8 @@ def _pdf_flate_stored(pay: bytes, room: int,
     code = _deflate_reproduce(raw, pay[2:-4])
     prefix = b""
     if not code and header:
-        got_hdr = _deflate_header_try(raw, pay[2:-4])
+        got_hdr = _deflate_header_try(raw, pay[2:-4],
+                                      big=header_big)
         if got_hdr is not None:
             code, prefix = got_hdr
     if not code:
@@ -11047,7 +11898,7 @@ def _pdf_flate_stored(pay: bytes, room: int,
 
 
 def _pdf_try_stream(pay: bytes, names, room: int,
-                    header=True):
+                    header=True, header_big=False):
     """(kind, code, stocke) ou None. kind 1 = Flate
     seul, 2/4 = ASCII85+Flate, 3/5 = ASCII85 seul
     (2/3 cadre ReportLab sans <~, 4/5 cadre Adobe)."""
@@ -11063,20 +11914,23 @@ def _pdf_try_stream(pay: bytes, names, room: int,
         else:
             return None  # espaces/z/raccourcis : litteral
         if len(names) == 2 and names[1] == b"FlateDecode":
-            got = _pdf_flate_stored(dec, room, header)
+            got = _pdf_flate_stored(dec, room, header,
+                                header_big)
             if got is None:
                 return None
             return base, got[0], got[1]
         if len(dec) > room:
             return None
         return base + 1, 0, dec
-    got = _pdf_flate_stored(pay, room, header)
+    got = _pdf_flate_stored(pay, room, header,
+                            header_big)
     if got is None:
         return None
     return 1, got[0], got[1]
 
 
-def _pdf_segments(data: bytes, header=True):
+def _pdf_segments(data: bytes, header=True,
+                  header_big=False):
     """Segments PDF v5.9 ou None. Le dictionnaire du
     flux est cherche dans les 4 Kio avant le mot-cle
     stream (apres le dernier endobj) ; /Length direct
@@ -11139,7 +11993,7 @@ def _pdf_segments(data: bytes, header=True):
             if len(pay) < 32:
                 continue
             got = _pdf_try_stream(pay, names, room,
-                                  header)
+                                  header, header_big)
             if got is None:
                 continue
             kind, code, stored = got
@@ -11158,7 +12012,8 @@ def _pdf_segments(data: bytes, header=True):
     return segs, repro, stored_total, n - repro
 
 
-def _pdf_candidate_payload(data: bytes, header=True):
+def _pdf_candidate_payload(data: bytes, header=True,
+                           header_big=False):
     """Payload mode 12 tid 25 ou None. Memes portes que
     PNG v5.8 (reproductible >= 40 %, expansion bornee,
     rendu si < 99 %). Corps solide lzma-6 et bz2-9 plus
@@ -11166,7 +12021,7 @@ def _pdf_candidate_payload(data: bytes, header=True):
     gros corps type images JPEG deballees, bz2-9 coute
     des minutes pour un gain improbable face a lzma-6 ;
     limite nommee dans pdf59_results.md)."""
-    got = _pdf_segments(data, header)
+    got = _pdf_segments(data, header, header_big)
     if got is None:
         return None
     segs, repro, stored_total, literal = got
@@ -11228,7 +12083,10 @@ def _pdf_decode(body: bytes, body_len: int) -> bytes:
             # compris en variante en-tetes (114-116).
             if kind > 5 or (code > 13 and not (
                     _DEFLATE_HDR_BASE + 1 <= code
-                    <= _DEFLATE_HDR_BASE + 13)) \
+                    <= _DEFLATE_HDR_BASE + 13)
+                    and not (_DEFLATE_CORR_BASE + 1
+                             <= code
+                             <= _DEFLATE_CORR_BASE + 13)) \
                     or size > len(body) \
                     or slot_len > body_len:
                 raise ValueError("PDF : descripteur inconnu")
@@ -11249,7 +12107,12 @@ def _pdf_decode(body: bytes, body_len: int) -> bytes:
         if kind in (1, 2, 4):  # flux zlib a reconstruire
             if not code or len(stored) < 6:
                 raise ValueError("PDF : flux incoherent")
-            if code > _DEFLATE_HDR_BASE:
+            if code > _DEFLATE_CORR_BASE:
+                stream = stored[:2] \
+                    + _deflate_corr_decode(
+                        code, stored[6:]) \
+                    + stored[2:6]
+            elif code > _DEFLATE_HDR_BASE:
                 stream = stored[:2] \
                     + _deflate_header_decode(
                         code, stored[6:]) \
@@ -13710,8 +14573,31 @@ def compress(data: bytes, disabled_modes=frozenset(),
              litlzma_index_candidate: bool = True,
              lzma_litctx_candidate: bool = True,
              lzma_litctx2_candidate: bool = False,
-             lzma_twosolid_candidate: bool = False) -> bytes:
-    """v7.3 REJETE en defaut (critique : gain
+             lzma_twosolid_candidate: bool = False,
+             columns_slope_candidate: bool = True,
+             header_big_candidate: bool = True,
+             fast_parse_candidate: bool = True,
+             token_corr_candidate: bool = True) -> bytes:
+    """v7.6 : token_corr_candidate (defaut, auto/max)
+    = corrections de tokens bornees sur les flux
+    deflate presque concordants (codes segment 201+,
+    samba deballe) ; False = header-only v7.5 sur ces
+    flux. fast_parse_candidate (defaut) = parse
+    deflate a table 10 bits, meme contrat/tailles que
+    le parse bit a bit v7.5 ; False reproduit v7.5
+    exact (ablation). Decompression toujours rapide.
+    v7.5 : header_big_candidate (defaut, auto/max)
+    = budget tokens header-only v6.0 releve a 4M pour
+    les flux deflate >= 1 Mio (le plafond 1M bloquait
+    des flux reels a tokens identiques : ZIP Joyfun
+    stocke, entrees silesia.zip litterales) ;
+    header_big_candidate=False reproduit v7.4 exact.
+    Jamais en rapide, decodeur inchange.
+    v7.4 : columns_slope_candidate (defaut) =
+    raffinement par pente de la porte colonnes sous
+    budget quand le meilleur candidat fait < 2 % de la
+    taille (frais fixes fenetre 4 Kio dominants) ;
+    False = v7.3 exact. v7.3 REJETE en defaut (critique : gain
     calibration unique, cout temps +12,7 %) :
     lzma_twosolid_candidate=True force la
     comparaison bornee des deux solides lzma-6
@@ -13876,6 +14762,14 @@ def compress(data: bytes, disabled_modes=frozenset(),
     v4.6 exact. fast_bwt=False reproduit le noyau
     BWT v4.5."""
     old = _set_fast_bwt(fast_bwt)
+    # v7.5 critique : budget global tokens "big" par
+    # fichier (24M visites, calibre pour laisser
+    # silesia.zip entier passer, borne un conteneur
+    # crafté multi-entrees). Restaure apres l'appel.
+    _budget_tok = _BIG_TOKEN_BUDGET.set(
+        24000000 if header_big_candidate else 0)
+    _parse_tok = _FAST_PARSE.set(fast_parse_candidate)
+    _corr_tok = _TOKEN_CORR.set(token_corr_candidate)
     try:
         return _compress_impl(data, disabled_modes, effort,
                               global_score, fast_first,
@@ -13902,8 +14796,13 @@ def compress(data: bytes, disabled_modes=frozenset(),
                               litlzma_index_candidate,
                               lzma_litctx_candidate,
                               lzma_litctx2_candidate,
-                              lzma_twosolid_candidate)
+                              lzma_twosolid_candidate,
+                              columns_slope_candidate,
+                              header_big_candidate)
     finally:
+        _TOKEN_CORR.reset(_corr_tok)
+        _FAST_PARSE.reset(_parse_tok)
+        _BIG_TOKEN_BUDGET.reset(_budget_tok)
         _set_fast_bwt(old)
 
 
@@ -13936,7 +14835,9 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
              litlzma_index_candidate: bool = True,
              lzma_litctx_candidate: bool = True,
              lzma_litctx2_candidate: bool = False,
-                   lzma_twosolid_candidate: bool = False) -> bytes:
+                   lzma_twosolid_candidate: bool = False,
+                   columns_slope_candidate: bool = True,
+                   header_big_candidate: bool = True) -> bytes:
     """disabled_modes : ablation (retirer un mode de la sélection auto).
     effort="auto" : sonde de sélection (grammaire seulement si très
     répétitif ou petit fichier, là où elle peut gagner).
@@ -14028,10 +14929,12 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
         # tournoi. En max : candidat seulement, le
         # tournoi complet tranche.
         got_cont = (
-            _png_candidate_payload(data, header_candidate)
+            _png_candidate_payload(data, header_candidate,
+                                   header_big_candidate)
             if data[:8] == _PNG_SIG
             else _pdf_candidate_payload(
-                data, header_candidate)
+                data, header_candidate,
+                header_big_candidate)
             if data[:5] == b"%PDF-"
             else ((_jpeg_candidate_payload(data)
                    if jpeg_candidate else None)
@@ -14039,7 +14942,8 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
                       if jpeg_prog_candidate else None))
             if data[:3] == b"\xff\xd8\xff"
             else _container_candidate_payload(
-                data, header_candidate))
+                data, header_candidate,
+                header_big_candidate))
         cont_cand = got_cont[0] if got_cont else None
         cont_literal = got_cont[1] if got_cont else 1.0
         if data[:3] == b"\xff\xd8\xff" and effort == "auto":
@@ -14415,8 +15319,30 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
                     (len(fast_payload) <= 0.30 * len(data)
                      or (not _probe_relation(data)
                          and not _probe_columns(data))))
+                # Critique v7.4 : meilleur candidat < 2 %
+                # et colonnes sondees positives : la
+                # sortie anticipee ne doit pas contourner
+                # la porte pente (records 100k rendait
+                # 2 009 sans jamais consulter les
+                # colonnes, mode 11 ~100). Si la porte
+                # autorise, on tombe dans le tournoi.
+                _early_best = min(
+                    [len(c) for c in (surf_cand, delta_cand,
+                                      long_cand, index_cand)
+                     if c is not None]
+                    + [len(best_fast), len(bz2_payload)])
+                _cols_veto_early = (
+                    columns_slope_candidate
+                    and 11 not in disabled_modes
+                    and len(data) >= 131072
+                    and _early_best < 0.02 * len(data)
+                    and (_cols_early := _probe_columns(data))
+                    and _budget_columns_allows(
+                        data, _early_best, _cols_early,
+                        columns_slope_candidate))
                 if len(bz2_payload) >= 0.95 * len(fast_payload) \
-                        and guarded:
+                        and guarded \
+                        and not _cols_veto_early:
                     # v4.8 (Silesia xml mesure) : bz2 deja
                     # calcule peut etre plus petit que le
                     # candidat lzma-6 sans battre le seuil
@@ -14504,7 +15430,8 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
                             and (not cols
                                  or not _budget_columns_allows(
                                      data, len(early_cand),
-                                     cols)))
+                                     cols,
+                                     columns_slope_candidate)))
                     else:
                         early_ok = (
                             ((exact_rate <= 0.10
@@ -14566,7 +15493,8 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
                     # anticipee surf/delta ci-dessus).
                     if cols and (
                             not _budget_columns_allows(
-                                data, len(best_payload), cols)
+                                data, len(best_payload), cols,
+                                columns_slope_candidate)
                             if tournament_budget
                             and len(data) >= 1048576
                             else _column_estimate_rejects(
@@ -14906,7 +15834,8 @@ def _compress_impl(data: bytes, disabled_modes=frozenset(),
         if 11 not in disabled_modes:
             col_strides = _probe_columns(data)
             if col_strides and _budget_columns_allows(
-                    data, budget_best, col_strides):
+                    data, budget_best, col_strides,
+                    columns_slope_candidate):
                 candidates.append((11, mode_column_compress(
                     data, "full" if global_score
                     else "full+no_global", strides=col_strides)))
